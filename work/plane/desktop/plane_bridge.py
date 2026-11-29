@@ -59,16 +59,18 @@ def _recognize(request, catalog):
         with Image.open(source) as image:
             if image.width * image.height > 24_000_000:
                 raise ValueError(too_large)
-            draft = recognize_image(image, catalog)
+            draft = recognize_image(image)
     except Image.DecompressionBombError:
         raise ValueError(too_large) from None
     except OSError:
         raise ValueError('无法读取图片，请使用 PNG、JPG、WebP 或 BMP 格式。') from None
-    fields = ('team', 'camp', 'position', 'template_id', 'star', 'advancement')
-    slots = [dict({k: s[k] for k in fields}, portrait=_portrait(draft['image'], s['source_rect']),
-                  candidates=s['candidates']) for s in draft['slots']]
+    ids = {tid for _, tid in roster_icon_entries(catalog)}
+    fields = ('team', 'camp', 'position', 'star', 'advancement')
+    slots = [dict({k: s[k] for k in fields}, template_id=s['template_id'] if s['template_id'] in ids else None,
+                  portrait=_portrait(draft['image'], s['source_rect']),
+                  candidates=[tid for tid in s['candidates'] if tid in ids]) for s in draft['slots']]
     heroes = [dict(id=tid, name=catalog.hero(tid).name, full_name=catalog.tables['Hero'][tid]['英雄名称'])
-              for _, tid in roster_icon_entries(catalog)]
+              for tid in sorted(ids)]
     return dict(source='screenshot', label=label, players=['左方', '右方'],
                 slots=_with_names(slots, catalog), heroes=heroes)
 
@@ -112,9 +114,12 @@ def dispatch(request, emit=None, *, workers=None):
     if action not in ('catalog', 'recognize', 'account', 'accounts', 'simulate'):
         raise ValueError('不支持的位面操作。')
     catalog = load_current_catalog()
-    if hasattr(catalog, 'dataset_label') and (action in ('recognize', 'account', 'accounts')
-            or (action == 'simulate' and request.get('source') != 'manual')):
-        raise ValueError('此版本请使用手动排阵。')
+    from_screenshot = action == 'recognize' or (action == 'simulate' and request.get('source') == 'screenshot')
+    if from_screenshot and getattr(catalog, 'dataset_label', None) == '演示角色':
+        raise ValueError('演示角色不能识别位面截图，请使用内置位面角色数据。')
+    if hasattr(catalog, 'dataset_label') and (action in ('account', 'accounts')
+            or (action == 'simulate' and request.get('source') == 'account')):
+        raise ValueError('此版本不支持读取位面账号，请截图导入或手动排阵。')
     if action == 'catalog':
         heroes = [dict(id=tid, name=row['短命名'] or row['英雄名称'], full_name=row['英雄名称'],
                        attributes={key: row[key] for key in ('力量', '敏捷', '智力', '体质', '韧性') if key in row})

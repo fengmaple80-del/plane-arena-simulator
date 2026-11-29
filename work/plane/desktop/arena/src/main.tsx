@@ -24,7 +24,7 @@ type Stage = keyof typeof LABELS
 const gamesIn = (roster: Roster) => [...new Set(roster.slots.map(s => s.team))].sort((a, b) => a - b)
 const chosen = (roster: Roster, game: number | null) => roster.slots.filter(s => game === null || s.team === game)
 
-const defaultSource: Source = screenshotInput ? "screenshot" : "manual"
+const defaultSource: Source = "manual"
 const blankSlots = () => [1, 2, 3].flatMap(team => [1, 2].flatMap(camp =>
   Array.from({ length: 6 }, (_, position): Slot => ({
     team, camp, position, template_id: null, name: "", star: null, advancement: null,
@@ -71,7 +71,7 @@ function Arena() {
   const teamPending = roster ? new Map(teams.map(game => [game, chosen(roster, game).filter(s => missing(s).length).length])) : new Map<number, number>()
 
   const onPaste = useEffectEvent((event: ClipboardEvent) => {
-    if (!dropZone.current || (locked.current && !(batchImages && screenshotQueue.current?.isReading())) || edit || previewOpen) return
+    if (modeTab !== "plane" || !dropZone.current || (locked.current && !(batchImages && screenshotQueue.current?.isReading())) || edit || previewOpen) return
     const images = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith("image/"))
     if (images.length === 0) return
     event.preventDefault()
@@ -80,7 +80,7 @@ function Arena() {
 
   const onNativeDrop = useEffectEvent((event: DragDropEvent) => {
     const box = dropZone.current?.getBoundingClientRect()
-    if (!box || event.type === "leave" || (locked.current && !(batchImages && screenshotQueue.current?.isReading())) || edit || previewOpen) { setDragging(false); return }
+    if (modeTab !== "plane" || !box || event.type === "leave" || (locked.current && !(batchImages && screenshotQueue.current?.isReading())) || edit || previewOpen) { setDragging(false); return }
     const { x, y } = event.position.toLogical(window.devicePixelRatio)
     const inside = x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
     setDragging(inside && event.type !== "drop")
@@ -336,7 +336,9 @@ function Arena() {
         calculate={value => calculate(value, null)} show={showRoster} />}
       <div className="setup-row">
         <div className="field compact-field"><Label htmlFor="simulation-mode">模拟模式</Label><div className="select-wrap">
-          <select id="simulation-mode" value={scoring ? "score" : "win"} disabled={busy} onChange={event => {setScoring(event.target.value === "score"); clearResult()}}>
+          <select id="simulation-mode" value={scoring ? "score" : "win"} disabled={busy} onChange={event => {
+             setScoring(event.target.value === "score"); screenshotQueue.current?.clearResults(); clearResult()
+           }}>
             <option value="win">胜率预测</option><option value="score">位面打分</option>
           </select><ChevronDown aria-hidden="true" /></div></div>
         <div className="field compact-field"><Label htmlFor="scope">模拟范围</Label><div className="select-wrap">

@@ -13,6 +13,7 @@ export type ScreenshotBatchHandle = {
   add: (images: ImageInput[], label?: string) => void
   update: (id: number, roster: Roster) => void
   setResult: (id: number, report: Report) => void
+  clearResults: () => void
 }
 const pendingCount = (roster: Roster) => roster.slots.filter(slot => missing(slot).length).length
 
@@ -68,6 +69,7 @@ export function ScreenshotBatch({ ref, busy, validSamples, recognize, calculate,
   useImperativeHandle(ref, () => ({ add, isReading: () => reading.current,
     update: (id, roster) => update(id, { roster, report: undefined, error: undefined, status: pendingCount(roster) ? "review" : "ready" }),
     setResult: (id, report) => update(id, { report, status: "done", error: undefined }),
+    clearResults: () => commit(rows => rows.map(row => row.report ? { ...row, report: undefined, status: "ready" } : row)),
   }))
 
   const eligible = (entry: Entry) => entry.selected && entry.roster && !pendingCount(entry.roster) && entry.status !== "done"

@@ -1,7 +1,7 @@
 import type { Report, Roster, SavedResult, WinBounds } from "./backend"
 import { otherSide, winRate } from "./result-presentation"
 
-export const screenshotInput: boolean = false
+export const screenshotInput: boolean = true
 export const accountInput: boolean = false
 export const builtInPortraits: boolean = true
 export const digestExport: { label: string; render: (entries: SavedResult[]) => Promise<Blob> } | undefined = undefined
