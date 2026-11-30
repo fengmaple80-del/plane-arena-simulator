@@ -5,7 +5,8 @@ candidate convention. They are executable rules, not calibrated probabilities.
 """
 from collections import defaultdict
 from decimal import Decimal
-from combat import Buff, UnsupportedMechanism
+from functools import partial
+from combat import Buff, UnsupportedMechanism, handles_events
 
 CHARM_BUFFS = (97, 122)
 
@@ -30,6 +31,22 @@ class StatusMechanics:
         buffs=combat.active_buffs(unit)
         totals=defaultdict(int)
         for buff in buffs:totals[buff.buff_id]+=buff.value*buff.stacks
+        flat = sum(b.stat_modifiers.get(stat, 0) * b.stacks for b in buffs)
+        return self._transform_stat(combat, unit, buffs, totals, {stat: flat}, stat, value)
+
+    def prepare_stat_transform(self, combat, unit, buffs, totals):
+        # Use the exact same active statuses and per-ID totals as Common.
+        # Keep individual contributions in status order for the original sum.
+        contributions = defaultdict(list)
+        for buff in buffs:
+            for stat, amount in buff.stat_modifiers.items():
+                if stat in self.common.STATS:
+                    contributions[stat].append(amount * buff.stacks)
+        flat = {stat: sum(values) for stat, values in contributions.items()}
+        return partial(self._transform_stat, combat, unit, buffs, totals, flat)
+
+    @staticmethod
+    def _transform_stat(combat, unit, buffs, totals, flat, stat, value):
         total=lambda bid:totals.get(bid,0)
         rate=0
         if stat=='speed':rate-=total(179)
@@ -70,7 +87,7 @@ class StatusMechanics:
                     for _ in range(buff.stacks):
                         combo_multiplier*=1+buff.value/100
             value*=min(4.0,combo_multiplier)
-        value+=sum(getattr(b,'stat_modifiers',{}).get(stat,0)*b.stacks for b in buffs)
+        value+=flat.get(stat,0)
         return max(0,value)
 
     def resolve_hit_context(self,combat,actor,target,skill_id,kind,context):
@@ -125,7 +142,11 @@ class StatusMechanics:
         damage_kind=kind
         if kind=='transfer' and skill_id in (66000022,66000070) and component_index is not None:
             damage_kind=strike['components'][component_index].get('source_damage_kind',kind)
-        total=lambda b:self.total(combat,target,b)
+        known = combat.known_buff_ids()
+        # Scoped combat has an audited status vocabulary. Real states are
+        # still queried at this hit; impossible status branches need no scan.
+        def total(bid):
+            return 0 if known is not None and bid not in known else self.total(combat, target, bid)
         # SS Adai reflects the settled incoming damage; Dawn does not amplify it again.
         dawn=0 if kind=='reflection' and skill_id==61004701 else total(61)
         vulnerability=total(115)+dawn
@@ -138,11 +159,15 @@ class StatusMechanics:
         for hook in combat.hooks:
             fn=getattr(hook,'additional_damage_reduction',None)
             if fn:reduction+=fn(combat,target,damage_kind)
+        # An additional reduction callback can exit the audited route.
+        known = combat.known_buff_ids()
         remaining_offset=0
         if damage_kind=='physical':
             context=getattr(combat,'current_hit_context',{}) or {}
             if not context.get('bypass_physical_immunity'):
-                reduction+=total(29)+min(40,sum(int(b.value)*b.stacks for b in combat.active_buffs(target) if b.buff_id==99))
+                guard = (min(40, sum(int(b.value) * b.stacks for b in combat.active_buffs(target) if b.buff_id == 99))
+                         if known is None or 99 in known else 0)
+                reduction+=total(29)+guard
                 reduction+=total(135)*(2 if target.race==3 else 1)
                 offset=float(context.get('physical_immunity_offset',0))
                 remaining_offset=max(0,offset-max(0,reduction))
@@ -336,6 +361,7 @@ class StatusMechanics:
         if combat.has_buff(actor,205):
             combat.dispel(actor,positive=False,actor=actor,skill_id=skill.skill_id)
 
+    @handles_events('damage')
     def on_event(self,combat,event):
         if event.kind!='damage':return
         actor=combat.units.get(event.actor_uid)

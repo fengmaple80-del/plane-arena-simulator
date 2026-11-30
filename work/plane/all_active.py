@@ -7,6 +7,8 @@ the rank-9 replay shows 61020401 deals only its 65% hit, so the segment is
 recorded as a no-damage candidate under an explicit source-checked policy.
 """
 import copy
+from dataclasses import dataclass
+from functools import lru_cache
 from decimal import Decimal
 from fractions import Fraction
 
@@ -18,6 +20,10 @@ PRIMARY_DAMAGE = {1,4,6,7,9,18,20,27,29,38,39,43,47,50,53,57,58,61,68}
 BUFF_EFFECTS = {3,41,45,56,65,70,73,99}
 ADDITIONAL_EFFECTS.add(45)
 PRIMARY_DAMAGE.add(49)
+
+# The compiled ordinary layout below has no dynamically rewritten effects,
+# intrinsic secondary components, or reads of the target's negative count.
+ORDINARY_CAST_EFFECTS = frozenset({1, 2, 3, 4, 5, 6, 7, 9, 12})
 
 
 def effect_arity(code):
@@ -211,26 +217,102 @@ def hit_context(c,actor,target,skill,kind,primary):
         # +100 percentage points still competes with the victim's resistance.
         if target.hp==target.max_hp:context['critical_chance_bonus']=100
         context['ignore_parry']=any(c.has_buff(target,b) for b in (36,171,217))
-    for hook in c.hooks:
-        fn=getattr(hook,'resolve_hit_context',None)
-        if fn:
-            updated=fn(c,actor,target,skill.skill_id,kind,context)
-            if updated is not None:context=updated
+    for fn in c.callbacks('resolve_hit_context'):
+        updated=fn(c,actor,target,skill.skill_id,kind,context)
+        if updated is not None:context=updated
     if any(code==26 for code,_ in skill.enemy_effects) and context.get('critical') is None:
         raise UnsupportedMechanism('Effect 26 critical outcome remains unresolved')
     return context
 
 
+def _precast_effects(skill_id, ally_effects, guard_dark_slash):
+    # Hiller's attack and Justice/King critical buffs apply before the
+    # first hit. The fox ancestor blessing also resolves before the
+    # caster's own hit (rank-9/g3 action 6), while still reaching the allies.
+    return tuple((code,v) for code,v in ally_effects
+                  if code==3 and (skill_id==61100301 and int(v[0])==25
+                      or skill_id in (61100201,61200201) and int(v[0])==17
+                      or skill_id in (61109001,61009001) and int(v[0])==130
+                      or skill_id==61120031 and int(v[0]) in (17,18)
+                      or skill_id in (61004801,61104801,61204801)
+                         and int(v[0]) in (40,41,75,76)))
+
+
+def _damage_kind(codes, primary):
+    return ('healing' if codes & {2, 74} else 'magical' if primary in (4, 9, 18)
+            else 'physical' if primary else 'true')
+
+
+def _fish_break(skill_id, effects, primary):
+    return (next((v for code, v in effects if code == 3 and int(v[0]) == 52), None)
+            if skill_id == 61106101 and primary is not None else None)
+
+
+def _base_hit_count(codes):
+    return 3 if 7 in codes else 2 if codes & {6, 9} else 1
+
+
+@dataclass(frozen=True, slots=True)
+class OrdinaryEffectBlock:
+    effects: tuple
+    codes: frozenset
+    primary: int | None
+    kind: str
+    flat_terms: tuple
+    fish_break: tuple | None
+
+    @classmethod
+    def compile(cls, skill_id, effects):
+        codes = frozenset(code for code, _ in effects)
+        primary = next((code for code, _ in effects if code in PRIMARY_DAMAGE), None)
+        return cls(effects, codes, primary, _damage_kind(codes, primary),
+                   tuple(values for code, values in effects if code in (5, 12)),
+                   _fish_break(skill_id, effects, primary))
+
+
+@dataclass(frozen=True, slots=True)
+class OrdinaryCast:
+    precast: OrdinaryEffectBlock
+    enemy: OrdinaryEffectBlock
+    ally: OrdinaryEffectBlock
+    self_ally: OrdinaryEffectBlock
+    hits: int
+
+
+@lru_cache(maxsize=256)
+def prepare_ordinary_cast(skill_id, enemy_effects, ally_effects, guard_dark_slash):
+    """Immutable configuration only; no targets, levels, status or RNG."""
+    precast = _precast_effects(skill_id, ally_effects, guard_dark_slash)
+    self_ally = tuple(e for e in ally_effects if e not in precast) if precast else ally_effects
+    enemy = OrdinaryEffectBlock.compile(skill_id, enemy_effects)
+    ally = OrdinaryEffectBlock.compile(skill_id, ally_effects)
+    return OrdinaryCast(OrdinaryEffectBlock.compile(skill_id, precast), enemy, ally,
+                        ally if not precast else OrdinaryEffectBlock.compile(skill_id, self_ally),
+                        _base_hit_count(enemy.codes))
+
+
 def apply_effects(c,actor,target,effects,skill,level,mod_snapshot):
     from combat import Buff,scaled,UnsupportedMechanism
-    if any(code in c.extra_effects for code, _ in effects):
-        for rewrite in c.effect_rewriters:
-            effects = rewrite(c, actor, target, skill, level, effects)
-    codes={code for code,_ in effects}
-    primary=next((code for code,_ in effects if code in PRIMARY_DAMAGE),None)
-    fish_break = (next((v for code,v in effects if code==3 and int(v[0])==52),None)
-                  if skill.skill_id==61106101 and primary is not None else None)
-    bonus=sum(int(scaled(v,level)) for code,v in effects if code in (5,12))
+    ordinary = type(effects) is OrdinaryEffectBlock
+    if ordinary:
+        block = effects
+        effects = block.effects
+        if not effects:
+            return
+        codes, primary, kind, fish_break = block.codes, block.primary, block.kind, block.fish_break
+        # No effect in this audited block uses the special-effects passes below.
+        special_effects = ()
+        bonus = sum(int(scaled(v, level)) for v in block.flat_terms) if block.flat_terms else 0
+    else:
+        if any(code in c.extra_effects for code, _ in effects):
+            for rewrite in c.effect_rewriters:
+                effects = rewrite(c, actor, target, skill, level, effects)
+        codes = {code for code, _ in effects}
+        primary = next((code for code, _ in effects if code in PRIMARY_DAMAGE), None)
+        kind = _damage_kind(codes, primary)
+        fish_break = _fish_break(skill.skill_id, effects, primary)
+        special_effects = effects
+        bonus = sum(int(scaled(v, level)) for code, v in effects if code in (5, 12))
     flat_bonus=bonus
     if 1550 in codes:
         # Explicit, narrowly source-checked interpretation; never rewrite the
@@ -240,7 +322,7 @@ def apply_effects(c,actor,target,effects,skill,level,mod_snapshot):
                interpreted_segment='(no damage effect)',amount=0,
                source_id=skill.source_id,server_verified=False)
     intellect_floor=0
-    for code,values in effects:
+    for code,values in special_effects:
         if code!=15:continue
         if skill.skill_id in (61005001,61105001):
             # User-approved Sasha rule, supported by retained report prefixes.
@@ -249,28 +331,29 @@ def apply_effects(c,actor,target,effects,skill,level,mod_snapshot):
             intellect_floor=max(intellect_floor,int(Decimal(str(actor.panel['intellect']))*coefficient))
         else:
             bonus+=pct(actor.panel['intellect'],scaled(values,level))
-    fish=sum(scaled(v,level) for code,v in effects if code==19)
-    fish*=sum(u.race==1 for u in c.alive(actor.camp))
+    fish=0 if ordinary else sum(scaled(v,level) for code,v in special_effects if code==19)
+    if fish:
+        fish*=sum(u.race==1 for u in c.alive(actor.camp))
     hp_before=target.hp
     purification_positive=(any(b.duration>0 and c.positive(b) for b in target.buffs)
                            if 60 in codes else None)
-    negative_count=c.negative_count(target,include_seal=True)
+    negative_count=0 if ordinary else c.negative_count(target,include_seal=True)
     old_context=c.current_hit_context
-    kind='healing' if codes & {2,74} else 'magical' if primary in (4,9,18) else 'physical' if primary else 'true'
     if primary==39:
         old_hp=actor.hp
         # 67 retained casts (31 non-full-HP discriminators) leave 1% of
         # current HP, not max HP. The cost precedes attack amplification.
         actor.hp=min(actor.hp,max(1,actor.hp//100))
         c.emit('health_cost',actor,actor,skill.skill_id,hp_before=old_hp,hp_after=actor.hp)
-    needs_context=primary is not None or bool(codes & {2,13,16,26,54,59,66,67,71,74})
+    needs_context=(primary is not None or (2 in codes if ordinary else
+                   bool(codes & {2,13,16,26,54,59,66,67,71,74})))
     c.current_hit_context=hit_context(c,actor,target,skill,kind,primary) if needs_context else {}
     if intellect_floor:
         c.current_hit_context['intellect_damage_floor']=intellect_floor
     try:
         # Non-primary damage effects form components of the SAME attack.
         extras=[]
-        for code,v in effects:
+        for code,v in special_effects:
             amount=0;extra_kind='true'
             if code==13:
                 # Selection reports retain Justice's fixed 2000 holy part,
@@ -312,9 +395,8 @@ def apply_effects(c,actor,target,effects,skill,level,mod_snapshot):
                 amount=int((attack//100)*scaled(v,level))//divisor
             if amount:extras.append(dict(kind=extra_kind,amount=amount,**({'source_effect':67} if code==67 else {})))
         if primary is not None:
-            for hook in c.hooks:
-                fn=getattr(hook,'additional_components',None)
-                if fn:extras.extend(fn(c,actor,target,skill,level) or [])
+            for fn in c.callbacks('additional_components'):
+                extras.extend(fn(c,actor,target,skill,level) or [])
         if skill.skill_id==66000103:
             # Raw Son artifact records place193 before the HP percentage.
             # The mark is still resolved after a lethal primary; the HP part
@@ -553,26 +635,22 @@ def execute_active(c,actor_uid,skill_id,*,skill_level,primary_uid=None,active_on
                           origin=copy.deepcopy(origin) if origin is not None else {'kind':'opening' if skill.activation_type==5 else 'ordinary'})
     try:
         if missing:c.emit('unresolved_passives',actor,None,skill_id,requirements=list(missing))
-        for hook in c.hooks:
-            fn=getattr(hook,'before_action',None)
-            if fn:fn(c,actor,skill)
+        for fn in c.callbacks('before_action'):
+            fn(c,actor,skill)
         if not actor.alive:
             return tuple(c.events[start:])
         c.current_action['before_action_dispatched']=True
         c.emit('action_start',actor,None,skill_id,skill_level=skill_level,level=skill_level,
                active_only=active_only,primary_uid=primary_uid,ordinary_primary_uid=primary_uid,
                origin=c.current_action['origin'])
-        # Hiller's attack and Justice/King critical buffs apply before the
-        # first hit. The fox ancestor blessing also resolves before the
-        # caster's own hit (rank-9/g3 action 6), while still reaching the allies.
-        precast=tuple((code,v) for code,v in skill.ally_effects
-                      if code==3 and (skill_id==61100301 and int(v[0])==25
-                          or skill_id in (61100201,61200201) and int(v[0])==17
-                          or skill_id in (61109001,61009001) and int(v[0])==130
-                          or skill_id==61120031 and int(v[0]) in (17,18)
-                          or skill_id in (61004801,61104801,61204801)
-                             and int(v[0]) in (40,41,75,76)))
-        if precast:c._apply(actor,actor,precast,skill,skill_level,[])
+        layout = c.prepared_cast(skill, actor.camp)
+        if layout is None:
+            precast = _precast_effects(skill_id, skill.ally_effects, actor.camp == 2
+                                       and c.mechanism_options.get('campaign_guard_dark_slash_precast', False))
+            if precast:
+                c._apply(actor, actor, precast, skill, skill_level, [])
+        elif layout.precast.effects:
+            c._apply(actor, actor, layout.precast, skill, skill_level, [])
         if skill_id == 66000044:
             # A self-applied 117 can add a recipient to this opening's 118.
             blessed = c.select_targets(skill.ally_target,actor,c.alive(actor.camp),ally=True,skill=skill)
@@ -588,21 +666,19 @@ def execute_active(c,actor_uid,skill_id,*,skill_level,primary_uid=None,active_on
             source=c._highest(enemies,1,lambda u:c.negative_count(u,include_seal=True))[0]
             snapshot=copy.deepcopy(c.negative_buffs(source,include_seal=True))
             c.current_action['negative_copy_source']=source.uid
-        codes={code for code,_ in skill.enemy_effects}
-        hits=3 if 7 in codes else 2 if codes & {6,9} else 1
+        codes = layout.enemy.codes if layout is not None else {code for code, _ in skill.enemy_effects}
+        hits = layout.hits if layout is not None else _base_hit_count(codes)
         if 58 in codes:
             initial=c.mechanism_options.get('effect58_initial_hit',1)
             if initial not in (0,1):raise ValueError('effect58_initial_hit must be 0 or 1')
             hits=max(1,initial+sum(u.race==1 for u in c.alive(actor.camp)))
-        for hook in c.hooks:
-            fn=getattr(hook,'hit_count_bonus',None)
-            if fn:hits+=fn(c,actor,skill)
+        for fn in c.callbacks('hit_count_bonus'):
+            hits+=fn(c,actor,skill)
         if not isinstance(hits,int) or hits<1:raise ValueError('Hit count must be a positive integer')
         hit=0
         while hit<hits and actor.alive:
-            for hook in c.hooks:
-                fn=getattr(hook,'before_hit',None)
-                if fn:fn(c,actor,skill,hit+1)
+            for fn in c.callbacks('before_hit'):
+                fn(c,actor,skill,hit+1)
             if not actor.alive:break
             enemies=[u for u in c.alive() if u.camp!=actor.camp]
             if primary is not None and not primary.alive:primary=c.ordinary_primary(actor,enemies)
@@ -611,6 +687,9 @@ def execute_active(c,actor_uid,skill_id,*,skill_level,primary_uid=None,active_on
             c.current_action.update(hit=hit+1,enemy_target_count=len(selected),kill_chain=False)
             c.emit('targets',actor,None,skill_id,side='enemy',hit=hit+1,
                    ordinary_primary_uid=primary.uid if primary else None,target_uids=[u.uid for u in selected])
+            # Keep the portable engine's per-target effect order for complex casts.
+            enemy_effects = (layout.enemy if layout is not None else
+                             tuple(e for e in skill.enemy_effects if skill_id != 61113001 or e[0] != 52))
             for target_index,target in enumerate(selected):
                 c.current_action['target_index']=target_index
                 effects=tuple(e for e in skill.enemy_effects if skill_id!=61113001 or e[0]!=52)
@@ -628,9 +707,8 @@ def execute_active(c,actor_uid,skill_id,*,skill_level,primary_uid=None,active_on
             if 58 in codes and actor.alive:
                 for code,values in skill.ally_effects:
                     if code==3 and int(values[0])==194:apply_status(c,actor,actor,values,skill,skill_level)
-            for hook in c.hooks:
-                fn=getattr(hook,'after_hit',None)
-                if fn:fn(c,actor,skill,hit+1)
+            for fn in c.callbacks('after_hit'):
+                fn(c,actor,skill,hit+1)
             #Seven clean first-round Golden Dragon attacks stop after their
             #first damaging hit applies Lust's charm to the attacker.
             if skill_id==61106301 and c.has_buff(actor,122):
@@ -647,12 +725,13 @@ def execute_active(c,actor_uid,skill_id,*,skill_level,primary_uid=None,active_on
             if skill_id==61120091:
                 c.current_action['flower_dual_blessing']=len(selected)==2
             c.emit('targets',actor,None,skill_id,side='ally',hit=1,target_uids=[u.uid for u in selected])
-            ally_effects=tuple((code,v) for code,v in skill.ally_effects
-                              if not (58 in codes and code==3 and int(v[0])==194))
+            ally_effects = (layout.ally if layout is not None else
+                            tuple((code, v) for code, v in skill.ally_effects
+                                  if not (58 in codes and code == 3 and int(v[0]) == 194)))
             for target in selected:
                 if not actor.alive:break
-                effects=ally_effects if target is not actor else tuple(
-                    e for e in ally_effects if e not in precast)
+                effects = ally_effects if target is not actor else (
+                    layout.self_ally if layout is not None else tuple(e for e in ally_effects if e not in precast))
                 c._apply(actor,target,effects,skill,skill_level,snapshot)
         stolen=c.current_action.get('speed_stolen') or ()
         if stolen:

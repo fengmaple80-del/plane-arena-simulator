@@ -11,7 +11,8 @@ from pathlib import Path
 import sqlite3
 
 from catalog import PlaneCatalog, load_current_catalog
-from combat import Buff, PlaneCombat, Unit, UnsupportedMechanism
+from all_active import ORDINARY_CAST_EFFECTS, prepare_ordinary_cast
+from combat import BUFF_EFFECTS, Buff, PlaneCombat, Unit, UnsupportedMechanism
 from mechanics import CommonMechanics
 from legacy_mechanics import LegacyMechanics
 from modern_mechanics import ModernMechanics
@@ -29,6 +30,11 @@ from moni_late import MoniLate
 
 ROOT = Path(__file__).resolve().parents[2]
 MONI_MECHANICS = (MoniEarly, MoniMiddle, MoniLate)
+
+# These ordinary effects/statuses in a fixed, passive-free roster only change
+# stat inputs through Combat's buff mutators, HP transitions and expiry below.
+# Rich/awakened/artifact/extension profiles retain the existing comparison path.
+_TRACKED_BUFFS = frozenset({5, 6, 16, 17, 18, 20, 21, 22, 25, 27, 28, 52, 71, 72})
 
 
 class PlaneSkillSession:
@@ -63,13 +69,62 @@ class PlaneSkillSession:
         self.combat=PlaneCombat(catalog,units,seed=seed,
             hooks=(self.panels,self.mechanics,self.legacy,self.statuses,self.modern,self.ss_adai,self.jinkai,self.tide_prince,*points,*finalists,*((self.missing_roster,) if self.missing_roster else ()),*self.activity_mechanics),
             damage_rule=self.mechanics.damage_rule,mechanism_options=mechanism_options)
+        self._stock_hooks = self.combat.hooks
         self.panels.initialize(self.combat)
         self.mechanics.initialize(self.combat)
         self.legacy.initialize(self.combat)
         self.modern.initialize(self.combat)
+        self.mechanics.enable_scoped_stats(self.combat, self.legacy, self.statuses, self.modern)
         self.round_end_in_progress=False
         self.round_end_failure=None
         self.round_end_stage=None
+
+    def prepare_simulation(self):
+        """Called for an owned, continuous simulation, not a conditioned replay."""
+        combat = self.combat
+        combat.prepare_rules(bind_hooks=combat.hooks is self._stock_hooks)
+        core = (self.panels, self.mechanics, self.legacy, self.statuses,
+                self.modern, self.ss_adai, self.jinkai, self.tide_prince)
+        if (combat.hooks != core or self.mechanics.artifact_levels or combat.extra_effects
+                or self.mechanics._scoped_stats_hooks is None):
+            return
+        ids = {61000001}
+        for unit in combat.units.values():
+            if type(unit) is not Unit or unit.awakened is not False:
+                return
+            if any(b.buff_id not in _TRACKED_BUFFS or b.stat_modifiers for b in unit.buffs):
+                return
+            hero = self.catalog.hero_for(unit)
+            if hero.artifact_ids or hero.supplemental_ids:
+                return
+            ids.update(hero.skill_ids)
+        try:
+            skills = {sid: self.catalog.skill(sid) for sid in ids}
+            if any(skill.passives or (sid != 61000001 and skill.activation_type != 1)
+                   for sid, skill in skills.items()):
+                return
+            if any(code not in ORDINARY_CAST_EFFECTS or (code in BUFF_EFFECTS and int(args[0]) not in _TRACKED_BUFFS)
+                   for skill in skills.values() for code, args in (*skill.enemy_effects, *skill.ally_effects)):
+                return
+            casts = {(sid, guard): prepare_ordinary_cast(sid, skill.enemy_effects, skill.ally_effects, guard)
+                     for sid, skill in skills.items()
+                     for guard in ((False, True) if sid == 61004101 else (False,))}
+        except (KeyError, TypeError, ValueError, IndexError):
+            # Leave bad/unhandled configuration to the original validations.
+            return
+        # No awakenings/passives or arbitrary effect writers on this route.
+        # The buff mutator restores the full dispatch before an unaudited buff
+        # can appear. Keep Jinkai's death listener: it also marks action state.
+        disabled = {(JinkaiMechanics, 'after_select_targets')}  # no passive 240
+        if _TRACKED_BUFFS.isdisjoint((121, 145, 192)):
+            disabled.add((StatusMechanics, 'on_event'))
+        if 223 not in _TRACKED_BUFFS:  # no 223 or passive 241
+            disabled.add((JinkaiMechanics, 'before_settlement'))
+        if 169 not in _TRACKED_BUFFS:
+            disabled.add((TidePrinceMechanics, 'before_settlement'))
+        if all(u.template_id != SsAdaiMechanics.REFLECTOR for u in combat.units.values()):
+            disabled.add((SsAdaiMechanics, 'on_event'))
+        combat.track_stat_writes(skills, _TRACKED_BUFFS, disabled_callbacks=disabled, casts=casts)
 
     @staticmethod
     def input_requirements(catalog,units,artifact_levels):
@@ -257,7 +312,10 @@ class PlaneSkillSession:
             if expiration_hooks:
                 expired_by_uid[unit.uid] = tuple(b for b in unit.buffs if b.duration <= 0)
             expired=[v for v in unit.buffs if v.buff_id==167 and v.duration<=0] if self.missing_roster else []
-            unit.buffs[:]=[b for b in unit.buffs if b.duration>0 and b.hits_remaining!=0]
+            remaining = [b for b in unit.buffs if b.duration>0 and b.hits_remaining!=0]
+            if len(remaining) != len(unit.buffs):
+                self.combat.note_stat_write(unit)
+            unit.buffs[:] = remaining
             if expired:self.missing_roster.removed(self.combat,unit,expired)
         self.legacy.after_status_expiration(self.combat)
         if expiration_hooks:

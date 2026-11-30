@@ -17,6 +17,9 @@ def run_battle(session_factory, seed, *, round_budget=100, event_budget=30000, t
         initial = {u.uid: dict(hp=u.hp, max_hp=u.max_hp, template_id=u.template_id,
                                 camp=u.camp, position=u.position)
                    for u in session.combat.units.values()}
+        prepare = getattr(session, 'prepare_simulation', None)
+        if prepare is not None:
+            prepare()
         missing = {key: value for key, value in session.unresolved().items() if value}
         if missing:
             import json

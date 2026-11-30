@@ -73,6 +73,14 @@ class Unit:
             if getattr(self, key) < 0:
                 raise ValueError('Panels cannot be negative')
             self.panel.setdefault(key, getattr(self, key))
+    def __setattr__(self, name, value):
+        if name == 'hp':
+            dirty = self.__dict__.get('_stat_life_changes')
+            if dirty is not None and (self.hp > 0) != (value > 0):
+                # Record the transition before any rescue or death callbacks.
+                dirty.add(self.uid)
+        object.__setattr__(self, name, value)
+
     @property
     def alive(self):
         return self.hp > 0
@@ -85,6 +93,78 @@ class Event:
     target_uid: str | None
     skill_id: int
     payload: dict = field(default_factory=dict)
+
+
+def handles_events(*kinds):
+    """Declare the event kinds on which a stock listener can have side effects."""
+    def register(fn):
+        fn._plane_event_kinds = kinds
+        return fn
+    return register
+
+
+class HookDispatch:
+    """Bind stock handlers once; retain their original order in each phase."""
+
+    PHASES = ('before_action', 'hit_count_bonus', 'before_hit', 'after_hit',
+              'resolve_hit_context', 'additional_components', 'preflight',
+              'before_apply_buff', 'before_damage', 'before_settlement',
+              'settle_component_hp', 'after_damage', 'on_lethal', 'after_select_targets')
+
+    def __init__(self, hooks, disabled=()):
+        def collect(phase):
+            return tuple(fn for h in hooks if (type(h), phase) not in disabled
+                         and (fn := getattr(h, phase, None)))
+        self.phases = {phase: collect(phase) for phase in self.PHASES}
+        listeners = tuple((fn, getattr(fn, '_plane_event_kinds', None))
+                          for fn in collect('on_event'))
+        self.other_events = tuple(fn for fn, kinds in listeners if kinds is None)
+        kinds = set().union(*(kinds for _, kinds in listeners if kinds is not None))
+        self.events = {kind: tuple(fn for fn, allowed in listeners
+                                  if allowed is None or kind in allowed) for kind in kinds}
+
+
+class PreparedRules:
+    """Battle-owned static decisions. HP, statuses and RNG are never cached here."""
+
+    def __init__(self, combat, *, bind_hooks=False):
+        self.catalog = combat.catalog
+        self.hooks = combat.hooks
+        self.dispatch = HookDispatch(self.hooks) if bind_hooks else None
+        self.options = combat.mechanism_options.copy()
+        self.passives = combat.LOCAL_PASSIVES | set().union(
+            *(getattr(h, 'supported_passives', ()) for h in self.hooks))
+        self.buffs = set().union(*(getattr(h, 'supported_buffs', ()) for h in self.hooks))
+        self.control = set().union(*(getattr(h, 'supported_control', ()) for h in self.hooks))
+        self.reactive = set().union(*(getattr(h, 'supported_reactive_skills', ()) for h in self.hooks))
+        self.requirements = {}
+        self.checked_parameters = {}
+
+
+class StatWrites:
+    """Write notifications for a battle whose stat inputs have been audited."""
+
+    def __init__(self, combat, skills, permitted_buffs, dispatch=None, casts=None):
+        self.dispatch = dispatch
+        self.casts = casts or {}
+        self.unit_map = combat.units
+        self.hooks = combat.hooks
+        self.units = tuple(combat.units.values())
+        self.indices = {u.uid: i for i, u in enumerate(self.units)}
+        self.skills = dict(skills)
+        self.permitted_buffs = permitted_buffs
+        # Compare once at the original refresh point after session setup.
+        self.dirty = set(self.indices)
+        self.roster_order = tuple(sorted(self.units, key=lambda u: (u.camp, u.position)))
+        self.owners = {}
+
+    def candidates(self, hook, code, camp, matches):
+        key = type(hook), code
+        possible = self.owners.get(key)
+        if possible is None:
+            possible = self.owners[key] = tuple(u for u in self.roster_order if matches(u, code))
+        # Eligibility is fixed, HP is not. Keep the original order and liveness filter.
+        return [u for u in possible if u.alive and (camp is None or u.camp == camp)]
 
 
 class PlaneCombat:
@@ -126,6 +206,69 @@ class PlaneCombat:
         self.current_action = None
         self.mechanism_options = dict(mechanism_options or {})
         self.active_counts = {}
+        self._prepared_rules = None
+        self.stat_writes = None
+
+    def track_stat_writes(self, skills, permitted_buffs, *, disabled_callbacks=(), casts=None):
+        dispatch = HookDispatch(self.hooks, disabled_callbacks) if disabled_callbacks else None
+        self.stat_writes = writes = StatWrites(self, skills, permitted_buffs, dispatch, casts)
+        for unit in writes.units:
+            unit._stat_life_changes = writes.dirty
+
+    def stop_tracking_stat_writes(self):
+        writes = self.stat_writes
+        if writes is not None:
+            self.stat_writes = None
+            for unit in writes.units:
+                unit.__dict__.pop('_stat_life_changes', None)
+
+    def note_stat_write(self, unit):
+        if self.stat_writes is not None:
+            self.stat_writes.dirty.add(unit.uid)
+
+    def prepare_rules(self, *, bind_hooks=False):
+        self._prepared_rules = PreparedRules(self, bind_hooks=bind_hooks)
+
+    def _audited_writes(self):
+        writes = self.stat_writes
+        if (writes is not None and writes.dispatch is not None and writes.hooks is self.hooks
+                and writes.unit_map is self.units and len(writes.units) == len(self.units)):
+            return writes
+        return None
+
+    def _hook_dispatch(self):
+        plan = self._prepared_rules
+        if plan is not None and plan.hooks is self.hooks:
+            writes = self._audited_writes()
+            return writes.dispatch if writes is not None else plan.dispatch
+        return None
+
+    def known_buff_ids(self):
+        """None for open-ended battles; the scoped write guard maintains this set."""
+        writes = self._audited_writes()
+        return writes.permitted_buffs if writes is not None else None
+
+    def callbacks(self, phase):
+        dispatch = self._hook_dispatch()
+        if dispatch is not None:
+            return dispatch.phases[phase]
+        # Resolve unknown or replaced hooks at the original call site.
+        return (fn for hook in self.hooks if (fn := getattr(hook, phase, None)))
+
+    def prepared_cast(self, skill, camp):
+        writes = self.stat_writes
+        if writes is None or writes.hooks is not self.hooks or writes.skills.get(skill.skill_id) is not skill:
+            return None
+        guard = (skill.skill_id == 61004101 and camp == 2
+                 and bool(self.mechanism_options.get('campaign_guard_dark_slash_precast', False)))
+        return writes.casts.get((skill.skill_id, guard))
+
+    def _current_plan(self):
+        plan = self._prepared_rules
+        if (plan is not None and plan.hooks is self.hooks and plan.catalog is self.catalog
+                and plan.options == self.mechanism_options):
+            return plan
+        return None
 
     def alive(self, camp=None):
         # (camp, position) is unique and fixed, so filtering a list sorted once
@@ -151,9 +294,14 @@ class PlaneCombat:
         event = Event(event_kind, actor.uid if isinstance(actor, Unit) else actor,
                       target.uid if isinstance(target, Unit) else target, skill_id, payload)
         self.events.append(event)
-        for hook in self.hooks:
-            callback = getattr(hook, 'on_event', None)
-            if callback:
+        dispatch = self._hook_dispatch()
+        if dispatch is None:
+            for hook in self.hooks:
+                callback = getattr(hook, 'on_event', None)
+                if callback:
+                    callback(self, event)
+        else:
+            for callback in dispatch.events.get(event_kind, dispatch.other_events):
                 callback(self, event)
         return event
 
@@ -201,12 +349,23 @@ class PlaneCombat:
         return not (copied and policy=='respect')
 
     def active_buffs(self, unit):
-        sealed = any(b.buff_id == 192 and b.duration > 0 for b in unit.buffs)
-        return [b for b in unit.buffs if b.duration > 0 and b.hits_remaining != 0 and
+        buffs = unit.buffs
+        if not buffs:
+            return []
+        sealed = any(b.buff_id == 192 and b.duration > 0 for b in buffs)
+        return [b for b in buffs if b.duration > 0 and b.hits_remaining != 0 and
                 (not sealed or not self.positive(b))]
 
     def has_buff(self, unit, buff_id):
-        return any(b.buff_id == buff_id for b in self.active_buffs(unit))
+        buffs = unit.buffs
+        if not buffs:
+            return False
+        known = self.known_buff_ids()
+        if known is not None and buff_id not in known:
+            return False
+        if (known is None or 192 in known) and any(b.buff_id == 192 and b.duration > 0 for b in buffs):
+            return any(b.buff_id == buff_id for b in self.active_buffs(unit))
+        return any(b.buff_id == buff_id and b.duration > 0 and b.hits_remaining != 0 for b in buffs)
 
     def negative_buffs(self, unit, *, include_seal=False):
         return [b for b in unit.buffs if not self.positive(b) and b.duration > 0
@@ -227,11 +386,16 @@ class PlaneCombat:
             if key in merged:merged[key].stacks+=buff.stacks
             else:
                 merged[key]=buff;result.append(buff)
+        if len(result) != len(unit.buffs):
+            self.note_stat_write(unit)
         unit.buffs[:]=result
 
     def apply_buff(self, target, buff):
         if not target.alive:
             return False
+        writes = self.stat_writes
+        if writes is not None and (buff.buff_id not in writes.permitted_buffs or buff.stat_modifiers):
+            self.stop_tracking_stat_writes()
         if buff.buff_id in self.COMPACT_STAT_DEBUFFS and buff.stacks>1:
             limited=any(getattr(h,'immunity',{}).get(target.uid,0)>0 for h in self.hooks)
             random_immunity=target.race==3 and any(b.buff_id==186 and b.value>0 for b in self.active_buffs(target))
@@ -241,9 +405,8 @@ class PlaneCombat:
                     accepted=self.apply_buff(target,replace(buff,stacks=1)) or accepted
                 return accepted
         row = self.buff_row(buff.buff_id)
-        for hook in self.hooks:
-            fn = getattr(hook, 'before_apply_buff', None)
-            if fn and fn(self, target, buff) is False:
+        for fn in self.callbacks('before_apply_buff'):
+            if fn(self, target, buff) is False:
                 self.emit('buff_blocked', buff.source_uid, target, buff.source_skill,
                           buff_id=buff.buff_id)
                 return False
@@ -269,6 +432,7 @@ class PlaneCombat:
                                distinct_sources and (b.source_uid, b.source_skill) !=
                                (buff.source_uid, buff.source_skill)]
         target.buffs.append(buff)
+        self.note_stat_write(target)
         self.emit('buff', buff.source_uid, target, buff.source_skill,
                   buff_id=buff.buff_id, duration=buff.duration, value=buff.value,
                   stacks=buff.stacks, source_uid=buff.source_uid)
@@ -282,6 +446,8 @@ class PlaneCombat:
         removed = [b for b in target.buffs if self.positive(b) == positive and
                    int(self.buff_row(b.buff_id)['是否可以被驱散']) == 0]
         target.buffs[:] = [b for b in target.buffs if b not in removed]
+        if removed:
+            self.note_stat_write(target)
         removed=[replace(b,stacks=1) if b.buff_id in self.COMPACT_STAT_DEBUFFS else b
                  for b in removed for _ in range(b.stacks if b.buff_id in self.COMPACT_STAT_DEBUFFS else 1)]
         self.emit('dispel', actor, target, skill_id, buff_ids=[b.buff_id for b in removed], positive=positive)
@@ -295,6 +461,8 @@ class PlaneCombat:
         # to the thief's ally, so neither the 181 block nor 是否可以被驱散 applies.
         removed = [b for b in target.buffs if self.positive(b)]
         target.buffs[:] = [b for b in target.buffs if b not in removed]
+        if removed:
+            self.note_stat_write(target)
         self.emit('steal', actor, target, skill_id, buff_ids=[b.buff_id for b in removed])
         return removed
 
@@ -360,10 +528,8 @@ class PlaneCombat:
             component_raw=adjusted
             blocked=(target.template_id==80600048 and any(h.apollo_blocks(self,actor,target,skill_id,part) for h in self.hooks if hasattr(h,'apollo_blocks')))
             if blocked:adjusted=0
-            for hook in self.hooks:
-                if blocked:break
-                fn = getattr(hook, 'before_damage', None)
-                if fn:
+            if not blocked:
+                for fn in self.callbacks('before_damage'):
                     adjusted = fn(self, actor, target, adjusted, skill_id, part['kind'])
             if not isinstance(adjusted, int) or adjusted < 0:
                 raise ValueError('Damage hook returned invalid amount')
@@ -378,10 +544,8 @@ class PlaneCombat:
         self.current_damage['components'] = resolved
         if len(resolved) > 1:
             kind = 'composite'
-        for hook in self.hooks:
-            fn = getattr(hook, 'before_settlement', None)
-            if fn:
-                amount = fn(self, actor, target, amount, skill_id, kind)
+        for fn in self.callbacks('before_settlement'):
+            amount = fn(self, actor, target, amount, skill_id, kind)
         # Some limits allocate exact component amounts. Keep those separate
         # from changes to the aggregate whose allocation is not known.
         before_settlement_amount = sum(p['resolved_amount'] for p in resolved)
@@ -408,12 +572,10 @@ class PlaneCombat:
         ordered = None
         resolved_count = len(resolved)
         if resolved_count > 1:
-            for hook in self.hooks:
-                settle = getattr(hook, 'settle_component_hp', None)
-                if settle:
-                    ordered = settle(self, actor, target, skill_id, resolved, amount)
-                    if ordered is not None:
-                        break
+            for settle in self.callbacks('settle_component_hp'):
+                ordered = settle(self, actor, target, skill_id, resolved, amount)
+                if ordered is not None:
+                    break
         if ordered is None:
             actual = self._apply_damage_hp(actor, target, amount, skill_id)
         else:
@@ -441,9 +603,8 @@ class PlaneCombat:
                   killed=not target.alive)
         # Resolve per-hit growth after all on-hit reactions, including charm.
         # Keep the saved event: nested reflection can alter the live context.
-        for hook in self.hooks:
-            fn=getattr(hook,'after_damage',None)
-            if fn:fn(self,damage_event)
+        for fn in self.callbacks('after_damage'):
+            fn(self, damage_event)
         already_reported=any(e.kind=='death' and e.target_uid==target.uid for e in self.events[reaction_start:])
         if directly_killed and not target.alive and not already_reported:
             devour=self.current_damage.get('devour_kill')
@@ -465,14 +626,13 @@ class PlaneCombat:
                     mark.hits_remaining = (2 if mark.hits_remaining is None else mark.hits_remaining) - 1
                     if mark.hits_remaining <= 0:
                         target.buffs.remove(mark)
+                        self.note_stat_write(target)
         if target.hp == 0 and not self.current_damage.get('bypass_lethal_protection'):
             start=len(self.events)
             self.current_damage['resolving_lethal_uid']=target.uid
             if rescue_first is None or not rescue_first(before, amount):
-                for hook in self.hooks:
-                    fn = getattr(hook, 'on_lethal', None)
-                    if fn:
-                        fn(self, actor, target, skill_id)
+                for fn in self.callbacks('on_lethal'):
+                    fn(self, actor, target, skill_id)
             self.current_damage.pop('resolving_lethal_uid',None)
             if target.alive:
                 for hook in self.hooks:
@@ -499,12 +659,23 @@ class PlaneCombat:
         return actual
 
     def requirements(self, skill_id):
-        skill = self.catalog.skill(skill_id)
-        reactive_handled=any(skill_id in getattr(h,'supported_reactive_skills',()) for h in self.hooks)
-        covered = self.LOCAL_PASSIVES | set().union(
-            *(set(getattr(h, 'supported_passives', ())) for h in self.hooks))
-        covered_buffs = self.BUILTIN_BUFFS | set().union(
-            *(set(getattr(h, 'supported_buffs', ())) for h in self.hooks))
+        return self._skill_requirements(self.catalog.skill(skill_id), self._current_plan())
+
+    def _skill_requirements(self, skill, plan):
+        skill_id = skill.skill_id
+        if plan is not None:
+            cached = plan.requirements.get(skill_id)
+            if cached is not None and cached[0] is skill:
+                return cached[1]
+            reactive_handled = skill_id in plan.reactive
+            covered = plan.passives
+            covered_buffs = self.BUILTIN_BUFFS | plan.buffs
+        else:
+            reactive_handled = any(skill_id in getattr(h, 'supported_reactive_skills', ()) for h in self.hooks)
+            covered = self.LOCAL_PASSIVES | set().union(
+                *(getattr(h, 'supported_passives', ()) for h in self.hooks))
+            covered_buffs = self.BUILTIN_BUFFS | set().union(
+                *(getattr(h, 'supported_buffs', ()) for h in self.hooks))
         required = []
         for side, selector, effects in [('enemy', skill.enemy_target, skill.enemy_effects),
                                          ('ally', skill.ally_target, skill.ally_effects)]:
@@ -519,19 +690,12 @@ class PlaneCombat:
                     required.append(f'buff behaviour {values[0]}')
         required.extend(f'passive {code}' for code, _ in skill.passives if code not in covered)
         required.extend(active_requirements(self, skill))
-        return tuple(required)
+        required = tuple(required)
+        if plan is not None:
+            plan.requirements[skill_id] = skill, required
+        return required
 
-    def preflight(self, actor, skill, skill_level, *, active_only):
-        if any(skill.skill_id in getattr(h,'supported_reactive_skills',()) for h in self.hooks):
-            raise UnsupportedMechanism('Reactive-only skill must run through its incoming-damage callback')
-        if not isinstance(skill_level, int) or isinstance(skill_level, bool) or skill_level < 1:
-            raise ValueError('An explicit positive integer skill_level is required')
-        if not actor.alive:
-            raise ValueError('A dead actor cannot execute a skill')
-        missing = self.requirements(skill.skill_id)
-        blocking = [r for r in missing if not (active_only and r.startswith(('passive ', 'candidate ', 'buff behaviour ')))]
-        if blocking:
-            raise UnsupportedMechanism('; '.join(blocking))
+    def _check_effect_parameters(self, skill):
         for effects in (skill.enemy_effects, skill.ally_effects):
             primaries = [c for c, _ in effects if c in PRIMARY_DAMAGE | {2}]
             if len(primaries) > 1:
@@ -545,10 +709,34 @@ class PlaneCombat:
                         raise ValueError('Non-finite effect parameter')
                 if code in (3, 56) and (int(values[3]) < 0 or not 0 <= float(values[4]) <= 100):
                     raise ValueError('Invalid status duration/probability')
+
+    def preflight(self, actor, skill, skill_level, *, active_only):
+        writes = self.stat_writes
+        if writes is not None and writes.skills.get(skill.skill_id) is not skill:
+            # New/rewritten skills don't inherit the mutation audit of the plan.
+            self.stop_tracking_stat_writes()
+        plan = self._current_plan()
+        reactive = (skill.skill_id in plan.reactive if plan is not None else
+                    any(skill.skill_id in getattr(h, 'supported_reactive_skills', ()) for h in self.hooks))
+        if reactive:
+            raise UnsupportedMechanism('Reactive-only skill must run through its incoming-damage callback')
+        if not isinstance(skill_level, int) or isinstance(skill_level, bool) or skill_level < 1:
+            raise ValueError('An explicit positive integer skill_level is required')
+        if not actor.alive:
+            raise ValueError('A dead actor cannot execute a skill')
+        missing = self.requirements(skill.skill_id)
+        blocking = [r for r in missing if not (active_only and r.startswith(('passive ', 'candidate ', 'buff behaviour ')))]
+        if blocking:
+            raise UnsupportedMechanism('; '.join(blocking))
+        if plan is None or plan.checked_parameters.get(skill.skill_id) is not skill:
+            self._check_effect_parameters(skill)
+            if plan is not None:
+                plan.checked_parameters[skill.skill_id] = skill
         for unit in self.units.values():
             for buff in unit.buffs:
                 self.buff_row(buff.buff_id)
-        supported_buffs = set().union(*(set(getattr(h, 'supported_buffs', ())) for h in self.hooks))
+        supported_buffs = (plan.buffs if plan is not None else
+                           set().union(*(getattr(h, 'supported_buffs', ()) for h in self.hooks)))
         for unit in self.alive():
             for buff in self.active_buffs(unit):
                 if buff.buff_id in (16, 43) and buff.buff_id not in supported_buffs:
@@ -557,15 +745,14 @@ class PlaneCombat:
         #b2a67673dac9/game2/action7: Solomon preempts while buff6 remains.
         if any((b.buff_id == 6 and skill.skill_id not in (66000091,66000044,66000045,66000023)) or (b.buff_id == 5 and skill.skill_id not in (61000001,66000103)) for b in self.active_buffs(actor)):
             raise UnsupportedMechanism('Silenced/stunned actor cannot execute an ordinary active; artifact timing requires separate evidence')
-        control = set().union(*(set(getattr(h, 'supported_control', ())) for h in self.hooks))
+        control = (plan.control if plan is not None else
+                   set().union(*(getattr(h, 'supported_control', ()) for h in self.hooks)))
         if any(b.buff_id in (20, 36, 97, 122, 171) and b.buff_id not in control for b in self.active_buffs(actor)):
             raise UnsupportedMechanism('Controlled/taunted action targeting needs an explicit control executor')
         if any(b.buff_id in (117, 209) and b.buff_id not in control for b in self.active_buffs(actor)):
             raise UnsupportedMechanism('Additional target status 117/209 requires target-count ordering evidence')
-        for hook in self.hooks:
-            fn = getattr(hook, 'preflight', None)
-            if fn:
-                fn(self, actor, skill)
+        for fn in self.callbacks('preflight'):
+            fn(self, actor, skill)
         preflight_active(self, actor, skill)
         return missing
 
@@ -616,10 +803,8 @@ class PlaneCombat:
             selected = [primary]
         if selected is None:
             selected = self._select_targets(spec, actor, candidates, primary=primary, ally=ally, skill=skill)
-        for hook in self.hooks:
-            fn = getattr(hook, 'after_select_targets', None)
-            if fn:
-                selected = fn(self, spec, actor, selected, candidates, ally)
+        for fn in self.callbacks('after_select_targets'):
+            selected = fn(self, spec, actor, selected, candidates, ally)
         return selected
 
     def _select_targets(self, spec, actor, candidates, *, primary=None, ally=False, skill=None):

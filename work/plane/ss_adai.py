@@ -1,16 +1,18 @@
 """SS Adai reflects primary damage and the observed Vik artifact appendage."""
 from decimal import Decimal
-from combat import UnsupportedMechanism,scaled
+from combat import UnsupportedMechanism,scaled, handles_events
 
 
 class SsAdaiMechanics:
     supported_reactive_skills={61004701}
+    REFLECTOR = 80500017
     def __init__(self,catalog):self.catalog=catalog
 
+    @handles_events('damage')
     def on_event(self,battle,event):
         if event.kind!='damage':return
         target=battle.units.get(event.target_uid);actor=battle.units.get(event.actor_uid)
-        if not target or target.template_id!=80500017 or not actor or not actor.alive or actor.camp==target.camp:return
+        if not target or target.template_id!=self.REFLECTOR or not actor or not actor.alive or actor.camp==target.camp:return
         parts=event.payload.get('components',[])
         primary=sum(p['resolved_amount'] for p in parts if p['kind'] in ('physical','magical'))
         if primary<=0:return

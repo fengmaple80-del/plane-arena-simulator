@@ -121,14 +121,25 @@ class PlaneCatalog:
 
     def skill(self, skill_id):
         row = self.tables['Skill'][skill_id]
+        source = self.sources['Skill']
+        cache = getattr(self, '_parsed_skills', None)
+        if cache is None:
+            self._parsed_skills = cache = {}
+        parsed = cache.get(skill_id)
+        # Catalog views and replay tools can edit rows. Reuse only an unchanged
+        # record from the same source; PlaneSkill and its parameters are immutable.
+        if parsed is not None and parsed[0] == source and parsed[1] == row:
+            return parsed[2]
         # Via's awakened combat record is cast directly in reports; its raw active flag is zero.
         activation=1 if skill_id==61120001 else int(row['是否是主动技能'])
-        return PlaneSkill(skill_id, row.get('技能名称', str(skill_id)), row.get('技能描述', ''), self.sources['Skill'],
+        skill = PlaneSkill(skill_id, row.get('技能名称', str(skill_id)), row.get('技能描述', ''), source,
                           activation,
                           tuple(map(int, row['技能对敌目标类型'].split('|'))),
                           tuple(map(int, row['技能对己方目标类型'].split('|'))),
                           segments(row['对敌方效果']), segments(row['对己方效果']),
                           segments(row['技能被动属性']))
+        cache[skill_id] = source, row.copy(), skill
+        return skill
 
     def hero_for(self, unit):
         return self.hero(unit.template_id, unit.awakened)

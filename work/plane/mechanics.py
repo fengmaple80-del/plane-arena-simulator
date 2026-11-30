@@ -5,9 +5,11 @@ implicit artifact level occurs here. See integration-mechanism-notes.md for gaps
 """
 from collections import defaultdict
 from decimal import Decimal
+from functools import partial
+from operator import attrgetter, itemgetter
 import os
 
-from combat import Buff, UnsupportedMechanism, scaled
+from combat import Buff, UnsupportedMechanism, scaled, handles_events
 from passives import (fallen_healing_multiplier, dragon_magic_damage,
                       mod_defence_multiplier, parse_angel_rescue)
 
@@ -38,6 +40,9 @@ class CommonMechanics:
         self.growth = defaultdict(float)
         self.applied = defaultdict(float)
         self._stats_key = None
+        self._scoped_stats_hooks = None
+        self._stats_scope = None
+        self._sealed_stat_camps = set()
         self._passive_cache = {}
         self.defence_below_zero = {}
         self._hela_dragon_attack = {}
@@ -52,7 +57,13 @@ class CommonMechanics:
         if not self.artifact_levels:
             self.supported_passives -= {180, 185}
 
+    @staticmethod
+    def _is_template(unit, template):
+        return unit.template_id == template
+
     def owners(self, combat, template, camp=None):
+        if combat.stat_writes is not None:
+            return combat.stat_writes.candidates(self, template, camp, self._is_template)
         return [u for u in combat.alive(camp) if u.template_id == template]
 
     def artifact_level(self, unit, skill_id):
@@ -84,21 +95,40 @@ class CommonMechanics:
                         self.immunity[ally.uid] += 6
         self.refresh_stats(combat)
 
-    def _set_bonus(self, unit, stat, value, bonuses):
+    def _set_bonus(self, unit, stat, value, adjustments):
         key = (unit.uid, stat)
         # Remove only this controller's previous contribution.
         base = getattr(unit, stat) - self.applied[key]
-        result = self._resolve_stat(unit, stat, base + value, bonuses)
+        result = self._resolve_stat(stat, base + value, adjustments)
         setattr(unit, stat, result)
         self.applied[key] = result-base
 
-    def _resolve_stat(self, unit, stat, value, bonuses):
+    def _stat_adjustments(self, combat, unit, *, buffs=None, totals=None):
+        # Bind the same ordered hooks once per unit. A prepared transform only
+        # shares read-only inputs during this refresh, never across mutations.
+        adjustments = []
         for hook in self._combat.hooks if self._combat else ():
-            if hook is self:continue
-            fn=getattr(hook,'stat_bonuses',None)
-            if fn:value+=bonuses[hook].get(stat,0)
-            fn=getattr(hook,'stat_transform',None)
-            if fn:value=fn(self._combat,unit,stat,value)
+            if hook is self:
+                continue
+            bonus = getattr(hook, 'stat_bonuses', None)
+            transform = getattr(hook, 'stat_transform', None)
+            if not (bonus or transform):
+                continue
+            values = bonus(combat, unit) if bonus else None
+            if transform:
+                prepare = getattr(hook, 'prepare_stat_transform', None) if buffs is not None else None
+                transform = (prepare(combat, unit, buffs, totals) if prepare
+                             else partial(transform, combat, unit))
+            adjustments.append((values, transform))
+        return adjustments
+
+    @staticmethod
+    def _resolve_stat(stat, value, adjustments):
+        for bonus, transform in adjustments:
+            if bonus is not None:
+                value += bonus.get(stat, 0)
+            if transform:
+                value = transform(stat, value)
         return max(0,int(value))
 
     def _speed_aura(self, combat, unit, allies):
@@ -141,11 +171,11 @@ class CommonMechanics:
         buffs = combat.active_buffs(target)
         rate = max((b.value for b in buffs if b.buff_id==42), default=0)
         value = self._speed_before_hooks(base,0,False,rate,buffs)
-        bonuses = {hook:hook.stat_bonuses(combat,target) for hook in combat.hooks
-                   if hook is not self and hasattr(hook,'stat_bonuses')}
-        return self._resolve_stat(target,'speed',value,bonuses)
+        return self._resolve_stat('speed', value, self._stat_adjustments(combat, target))
 
     STATS = ('physical_attack', 'magical_attack', 'speed', 'physical_defence', 'magical_defence')
+    _stat_values = attrgetter(*STATS)
+    _stat_panel = itemgetter(*STATS)
     # Verification only: recompute on every skipped refresh and fail if stale.
     SHADOW_STATS = os.environ.get('PLANE_STATS_SHADOW') == '1'
 
@@ -155,152 +185,315 @@ class CommonMechanics:
         Recalculation is idempotent, so an unchanged key after a completed
         refresh means the result would be identical.
         """
-        stats = self.STATS
-        hooks = [h for h in (self._combat.hooks if self._combat else ())
-                 if h is not self and hasattr(h, 'stat_inputs')]
+        return combat.mechanism_options.copy(), self._refresh_rows(combat, combat.units.values())
+
+    def _refresh_rows(self, combat, units):
+        attack, magic, speed, physical_def, magical_def = self.STATS
+        stat_inputs = [h.stat_inputs for h in (self._combat.hooks if self._combat else ())
+                       if h is not self and hasattr(h, 'stat_inputs')]
+        applied, growth = self.applied.get, self.growth.get
         rows = []
-        for unit in combat.units.values():
+        for unit in units:
             uid = unit.uid
-            rows.append((unit.hp > 0, unit.template_id,
-                         tuple(getattr(unit, s) for s in stats),
-                         tuple(unit.panel.get(s) for s in stats),
-                         tuple(self.applied.get((uid, s), 0.0) for s in stats),
-                         self.growth.get((uid, 'physical_attack'), 0.0),
-                         self.growth.get((uid, 'magical_attack'), 0.0),
-                         self.dragon_actions.get(uid, 0),
-                         tuple((b.buff_id, b.value, b.stacks, b.duration > 0, b.hits_remaining != 0,
-                                b.source_uid, b.source_skill, b.source_attack,
-                                tuple(sorted(b.stat_modifiers.items())) if b.stat_modifiers else ())
-                               for b in unit.buffs),
-                         tuple(h.stat_inputs(combat, unit) for h in hooks)))
-        return (tuple(sorted(combat.mechanism_options.items(), key=lambda kv: kv[0])), tuple(rows))
+            panel = unit.panel
+            try:
+                panel_stats = self._stat_panel(panel) if type(panel) is dict else None
+            except KeyError:
+                panel_stats = None
+            if panel_stats is None:
+                panel_stats = (panel.get(attack), panel.get(magic), panel.get(speed),
+                               panel.get(physical_def), panel.get(magical_def))
+            rows.append((unit.alive, unit.template_id, self._stat_values(unit), panel_stats,
+                         (applied((uid, attack), 0.0), applied((uid, magic), 0.0), applied((uid, speed), 0.0),
+                          applied((uid, physical_def), 0.0), applied((uid, magical_def), 0.0)),
+                         growth((uid, attack), 0.0), growth((uid, magic), 0.0), self.dragon_actions.get(uid, 0),
+                         tuple([(b.buff_id, b.value, b.stacks, b.duration > 0, b.hits_remaining != 0,
+                                 b.source_uid, b.source_skill, b.source_attack,
+                                 b.stat_modifiers.copy() if b.stat_modifiers else None)
+                                for b in unit.buffs]),
+                         tuple([inputs(combat, unit) for inputs in stat_inputs])))
+        return tuple(rows)
+
+    def enable_scoped_stats(self, combat, legacy, statuses, modern):
+        # Only these stat producers have the dependency audit below. Other
+        # rosters with extra stat producers keep the full-refresh path.
+        contributors = ('stat_bonuses', 'stat_transform', 'combo_growth_for')
+        if any(h not in (legacy, statuses, modern) and
+               any(hasattr(h, name) for name in contributors) for h in combat.hooks):
+            return
+        self._scoped_stats_hooks = combat.hooks, modern
+        table = combat.catalog.tables.get('Buff', {})
+        self._defence_only_buffs = {
+            bid: fields for bid, fields in (
+                (28, ('physical_defence', 'magical_defence')),
+                (52, ('physical_defence',)), (71, ('physical_defence',)),
+                (72, ('magical_defence',)),
+            ) if str(table.get(bid, {}).get('buffordebuff')) == '0'
+        }
+
+    def _scope_key(self, combat):
+        if self._scoped_stats_hooks is None:
+            return None
+        hooks, modern = self._scoped_stats_hooks
+        if combat.hooks is not hooks or modern.claw_links:
+            # Bloodclaw reads statuses on other units, not just their panels.
+            return None
+        return (tuple((u.uid, u.camp, u.position, u.race, u.profession, u.awakened)
+                      for u in combat.units.values()),
+                tuple(modern.initial_mages.items()), self.skill_level, tuple(self.artifact_levels.items()))
+
+    def _defence_fields_for(self, before, after):
+        def split(rows):
+            ordinary, physical, magical = [], [], []
+            for row in rows:
+                fields = self._defence_only_buffs.get(row[0]) if row[-1] is None else None
+                if fields is None:
+                    ordinary.append(row)
+                else:
+                    if 'physical_defence' in fields:
+                        physical.append(row)
+                    if 'magical_defence' in fields:
+                        magical.append(row)
+            return ordinary, physical, magical
+        rest, physical, magical = split(before)
+        new_rest, new_physical, new_magical = split(after)
+        if rest != new_rest:
+            return None  # recompute all five stats of this unit
+        return tuple(stat for stat, changed in (('physical_defence', physical != new_physical),
+                                               ('magical_defence', magical != new_magical)) if changed)
+
+    def _scoped_work(self, combat, key, scope, changed=None):
+        if scope is None or scope != self._stats_scope or self._stats_key is None:
+            return None
+        options, rows = key
+        old_options, old_rows = self._stats_key
+        if options != old_options or len(rows) != len(old_rows):
+            return None
+        work = []
+        candidates = (enumerate(zip(combat.units.values(), old_rows, rows)) if changed is None else
+                      ((i, (unit, old_rows[i], rows[i])) for i, unit in changed))
+        for i, (unit, before, after) in candidates:
+            if before == after:
+                continue
+            # For the audited hooks, cross-unit stat inputs are roster/alive,
+            # source panels, seal, and Bloodclaw. Own growth and other statuses
+            # are local here; event handlers still apply cross-unit reactions.
+            if before[:2] != after[:2] or before[3] != after[3]:
+                return None
+            old_buffs, new_buffs = before[-2], after[-2]
+            if old_buffs != new_buffs and (tuple(b for b in old_buffs if b[0] == 192) !=
+                                          tuple(b for b in new_buffs if b[0] == 192)):
+                return None
+            fields = (self._defence_fields_for(old_buffs, new_buffs)
+                      if before[:-2] == after[:-2] and before[-1] == after[-1] else None)
+            work.append((i, unit, fields))
+        return work
+
+    def _refresh_scoped(self, combat, key, work):
+        fish_policy = combat.mechanism_options.get('fish_artifact_defence_policy', 'stack')
+        allies = self._alive_by_camp(combat.alive()) if any(fields is None for _, _, fields in work) else None
+        rows = list(key[1])
+        for index, unit, fields in work:
+            if fields is None:
+                self._refresh_unit_stats(combat, unit, allies, self._sealed_stat_camps, fish_policy)
+            elif fields:
+                buffs, totals, maxima = self._buff_totals(combat, unit)
+                adjustments = self._stat_adjustments(combat, unit, buffs=buffs, totals=totals)
+                self._refresh_defences(combat, unit, buffs, totals, maxima, adjustments, fish_policy, fields)
+            row = rows[index]
+            applied = tuple(self.applied.get((unit.uid, s), 0.0) for s in self.STATS)
+            # Write back the two output fields of the key without rescanning
+            # anyone's buffs. The stat producers do not mutate their inputs.
+            rows[index] = (*row[:2], self._stat_values(unit), row[3], applied, *row[5:])
+        self._stats_key = key[0], tuple(rows)
 
     def _stats_snapshot(self, combat):
-        return ([tuple(getattr(u, s) for s in self.STATS) for u in combat.units.values()],
-                dict(self.applied), dict(self.defence_below_zero))
+        return ([self._stat_values(u) for u in combat.units.values()], dict(self.applied),
+                dict(self.defence_below_zero), dict(self._hela_dragon_attack))
+
+    def _verify_stats_current(self, combat, reason):
+        before = self._stats_snapshot(combat)
+        self._refresh_stats_full(combat)
+        if self._stats_snapshot(combat) != before:
+            raise AssertionError(f'{reason} left stale stats after {len(combat.events)} events')
+
+    def _refresh_written_stats(self, combat, writes):
+        if (self._stats_key is None or combat.units is not writes.unit_map or combat.hooks is not writes.hooks
+                or len(combat.units) != len(writes.units) or combat.mechanism_options != self._stats_key[0]):
+            combat.stop_tracking_stat_writes()
+            return False
+        if writes.dirty:
+            options, old_rows = self._stats_key
+            changed = sorted((writes.indices[uid], combat.units[uid]) for uid in writes.dirty)
+            writes.dirty.clear()
+            current = self._refresh_rows(combat, (unit for _, unit in changed))
+            rows = list(old_rows)
+            for (index, _), row in zip(changed, current):
+                rows[index] = row
+            if any(rows[i] != old_rows[i] for i, _ in changed):
+                self._settle_stats(combat, (options, tuple(rows)), changed=changed)
+        if self.SHADOW_STATS:
+            if self._refresh_inputs(combat) != self._stats_key:
+                raise AssertionError(f'Untracked stat input after {len(combat.events)} events')
+            self._verify_stats_current(combat, 'Write-driven refresh')
+        return True
 
     def refresh_stats(self, combat):
         if getattr(combat,'defer_copy_stats',False):return
+        writes = combat.stat_writes
+        if writes is not None and self._refresh_written_stats(combat, writes):
+            return
         key = self._refresh_inputs(combat)
         if key == self._stats_key:
             if self.SHADOW_STATS:
-                before = self._stats_snapshot(combat)
-                self._refresh_stats_full(combat)
-                if self._stats_snapshot(combat) != before:
-                    raise AssertionError(f'Skipped stat refresh would be stale after {len(combat.events)} events')
+                self._verify_stats_current(combat, 'Unchanged inputs')
             return
-        self._refresh_stats_full(combat)
+        self._settle_stats(combat, key)
+
+    def _settle_stats(self, combat, key, *, changed=None):
+        scope = self._scope_key(combat)
+        work = self._scoped_work(combat, key, scope, changed=changed)
+        if work is not None:
+            self._refresh_scoped(combat, key, work)
+            if self.SHADOW_STATS and changed is None:
+                self._verify_stats_current(combat, 'Scoped refresh')
+            return
+        self._sealed_stat_camps = self._refresh_stats_full(combat)
         self._stats_key = self._refresh_inputs(combat)
+        self._stats_scope = self._scope_key(combat)
+
+    @staticmethod
+    def _alive_by_camp(alive):
+        by_camp = defaultdict(list)
+        for unit in alive:
+            by_camp[unit.camp].append(unit)
+        return by_camp
+
+    @staticmethod
+    def _buff_totals(combat, unit):
+        buffs = combat.active_buffs(unit)
+        totals = defaultdict(int)
+        maxima = {}
+        for buff in buffs:
+            totals[buff.buff_id] += buff.value * buff.stacks
+            maxima[buff.buff_id] = max(maxima.get(buff.buff_id, buff.value), buff.value)
+        return buffs, totals, maxima
 
     def _refresh_stats_full(self, combat):
         fish_policy=combat.mechanism_options.get('fish_artifact_defence_policy','stack')
         if fish_policy not in ('stack','largest_active'):
             raise ValueError('Unknown Fish artifact defence policy')
-        sealed_camps = {u.camp for u in combat.alive() if combat.has_buff(u, 192)}
+        alive = combat.alive()
+        allies_by_camp = self._alive_by_camp(alive)
+        sealed_camps = {u.camp for u in alive if combat.has_buff(u, 192)}
         for unit in combat.units.values():
-            allies = combat.alive(unit.camp)
-            buffs = combat.active_buffs(unit)
-            totals=defaultdict(int);maxima={}
-            for buff in buffs:
-                totals[buff.buff_id]+=buff.value*buff.stacks
-                maxima[buff.buff_id]=max(maxima.get(buff.buff_id,buff.value),buff.value)
-            total = lambda bid: totals.get(bid,0)
-            maximum = lambda bid: maxima.get(bid,0)
-            # These bonuses read panels, buffs and counters, none of which
-            # changes while this unit's five current stats are recalculated.
-            # Keep the cache local: later buff mutations must be seen immediately.
-            bonuses={hook:hook.stat_bonuses(combat,unit)
-                     for hook in (self._combat.hooks if self._combat else ())
-                     if hook is not self and hasattr(hook,'stat_bonuses')}
-            physical = self.growth[(unit.uid, 'physical_attack')]
-            magical = self.growth[(unit.uid, 'magical_attack')]
-            if unit.alive:
-                # Internal mage mirrors: sealing one's own allies does not
-                # enable one's own Vik (zaodianshui15/g3/Mod's first hit).
-                if any(camp != unit.camp for camp in sealed_camps) and unit.position >= 3:
-                    for vik in self.owners(combat, self.VIK, unit.camp):
-                        if vik is not unit:
-                            magical += (vik.panel['magical_attack']//100) * scaled(('15', '.7'), self.skill_level)
-                # A seal disables the recipient's positive effects, without
-                # removing their ownership. Fallen's separate aura counts
-                # retained layers (selection attempt10's first dragon cast).
-                positives = sum(b.stacks for b in unit.buffs if b.duration > 0
-                                and b.hits_remaining != 0 and combat.positive(b))
-                for fallen in self.owners(combat, self.FALLEN, unit.camp):
-                    if unit is not fallen and unit.race == 3 and unit.position % 3 == fallen.position % 3:
+            self._refresh_unit_stats(combat, unit, allies_by_camp, sealed_camps, fish_policy)
+        return sealed_camps
+
+    def _refresh_unit_stats(self, combat, unit, allies_by_camp, sealed_camps, fish_policy):
+        allies = allies_by_camp[unit.camp]
+        buffs, totals, maxima = self._buff_totals(combat, unit)
+        total = lambda bid: totals.get(bid,0)
+        maximum = lambda bid: maxima.get(bid,0)
+        adjustments = self._stat_adjustments(combat, unit, buffs=buffs, totals=totals)
+        physical = self.growth[(unit.uid, 'physical_attack')]
+        magical = self.growth[(unit.uid, 'magical_attack')]
+        if unit.alive:
+            # Internal mage mirrors: sealing one's own allies does not
+            # enable one's own Vik (zaodianshui15/g3/Mod's first hit).
+            if any(camp != unit.camp for camp in sealed_camps) and unit.position >= 3:
+                for vik in allies:
+                    if vik.template_id == self.VIK and vik is not unit:
+                        magical += (vik.panel['magical_attack']//100) * scaled(('15', '.7'), self.skill_level)
+            if unit.race == 3:
+                fallen_sources = [ally for ally in allies if ally.template_id == self.FALLEN
+                                  and ally is not unit and ally.position % 3 == unit.position % 3]
+                if fallen_sources:
+                    # Fallen counts retained layers, including positives
+                    # a seal disables. Karma counts only effective layers.
+                    positives = sum(b.stacks for b in unit.buffs if b.duration > 0
+                                    and b.hits_remaining != 0 and combat.positive(b))
+                    for fallen in fallen_sources:
                         physical += (fallen.panel['physical_attack'] // 100) * min(200, 15 * positives)
-                if unit.race == 3:
+                karmas = [b for b in buffs if b.buff_id == 216]
+                if karmas:
                     karma_count = sum(b.stacks for b in buffs if combat.positive(b))
-                    for karma in (b for b in buffs if b.buff_id == 216):
+                    for karma in karmas:
                         if karma.source_attack is None:
                             raise ValueError('Karma requires caster panel attack captured at application')
                         physical += (karma.source_attack // 100) * min(200, karma.value * karma_count)
-                level = self.artifact_level(unit, 66000087)
-                if unit.template_id == self.DRAGON and level is not None:
-                    physical += unit.panel['physical_attack'] * min(1.5, self.dragon_actions[unit.uid] * scaled(('10', '2'), level) / 100)
-            # Retained Yoyo heals and attack bounds use the integer percent;
-            # keep the original status value for transfers and evidence.
-            all_rate = (maximum(42) + int(maximum(64))) / 100
-            for stat, growth, flat in [('physical_attack', physical, total(11) + total(25) - maximum(26)),
-                                       ('magical_attack', magical, total(25) - maximum(26))]:
-                base = getattr(unit, stat) - self.applied[(unit.uid, stat)]
-                rate=all_rate
-                rate+=(total(133)+(total(132) if stat=='physical_attack' else 0))/100
-                if stat == 'physical_attack':
-                    rate-=maximum(120)/100
-                    for buff in buffs:
-                        if buff.buff_id==118:
-                            source=combat.units.get(buff.source_uid)
-                            demons=sum(u.race==3 for u in combat.alive(source.camp)) if source else 0
-                            rate-=(buff.value+5*demons)/100
-                if unit.template_id == self.SON and stat == 'physical_attack':
-                    # User-confirmed: Son's conversion and panel attack are
-                    # combined before Lust/Sloth percentage attack changes.
-                    value=max(0,(base+growth+flat)*max(0,1+rate))
-                else:
-                    value=max(0,base*max(0,1+rate)+growth+flat)
-                if unit.template_id==80600021 and stat=='physical_attack':
-                    # Hela's transfer ignores the combo increment, not other
-                    # statuses. Resolve the same transforms for the ranking copy.
-                    combo=sum(h.combo_growth_for(unit) for h in combat.hooks if hasattr(h,'combo_growth_for'))
-                    if combo:
-                        ranked=max(0,base*max(0,1+rate)+(growth-combo)+flat)
-                        self._hela_dragon_attack[unit.uid]=self._resolve_stat(unit,stat,int(ranked),bonuses)
-                        # The combo portion receives the same percentage changes
-                        # as panel attack; unrelated flat gains stay outside.
-                        value=max(0,(base+combo)*max(0,1+rate)+(growth-combo)+flat)
-                    else:self._hela_dragon_attack.pop(unit.uid,None)
-                self._set_bonus(unit, stat, int(value) - base, bonuses)
-            aura, after_percent, _ = self._speed_aura(combat,unit,allies)
-            base = unit.speed - self.applied[(unit.uid, 'speed')]
-            adjusted_speed = self._speed_before_hooks(base,aura,after_percent,maximum(42),buffs)
-            self._set_bonus(unit, 'speed', adjusted_speed-base, bonuses)
-            for stat in ('physical_defence', 'magical_defence'):
-                base = getattr(unit, stat) - self.applied[(unit.uid, stat)]
-                # Sophia/Queen artifact description parameters:6+L attack/
-                # speed,12+2L defence. Reuse the existing stage1890 analysis.
-                # The tooltip gives six layers, but repeated-copy reports
-                # distinguish that naive48% interpretation from an empirical
-                # cap. Keep the alternative explicit in every run manifest.
-                hela_cap=combat.mechanism_options.get('hela_defence_cap_percent',maximum(180)*6)
-                if not isinstance(hela_cap,(int,float)) or isinstance(hela_cap,bool) or not 0<=hela_cap<=100:
-                    raise ValueError('Hela defence cap must be an explicit percent in0..100')
-                # 52/71 are the same physical-defence percentage opcode49.
-                # Both defence kinds use their base before percentage changes.
-                rate = maximum(42) * 2 - min(total(180),hela_cap) - total(71 if stat=='physical_defence' else 72)
-                if stat == 'physical_defence':
-                    fish_46=min(300,sum(b.value*b.stacks for b in buffs if b.buff_id==46 and b.source_skill==66000023))
-                    if fish_policy=='largest_active':
-                        fish_46=max((b.value for b in buffs if b.buff_id==46 and b.source_skill==66000023),default=0)
-                    other_46=max((b.value for b in buffs if b.buff_id==46 and b.source_skill!=66000023),default=0)
-                    rate += fish_46+other_46-total(52)-min(30,total(81))
-                raw_base = max(0, base + total(27) - maximum(28))
-                raw_value = raw_base * (1 + rate / 100)
-                # Keep the part lost to the display/stat floor. Mod's temporary
-                # hit defence shares this percentage sum and is applied later.
-                self.defence_below_zero[(unit.uid,stat)] = min(0,raw_value)
-                value = max(0,raw_value)
-                self._set_bonus(unit, stat, int(value) - base, bonuses)
+            level = self.artifact_level(unit, 66000087)
+            if unit.template_id == self.DRAGON and level is not None:
+                physical += unit.panel['physical_attack'] * min(1.5, self.dragon_actions[unit.uid] * scaled(('10', '2'), level) / 100)
+        # Retained Yoyo heals and attack bounds use the integer percent;
+        # keep the original status value for transfers and evidence.
+        all_rate = (maximum(42) + int(maximum(64))) / 100
+        for stat, growth, flat in [('physical_attack', physical, total(11) + total(25) - maximum(26)),
+                                   ('magical_attack', magical, total(25) - maximum(26))]:
+            base = getattr(unit, stat) - self.applied[(unit.uid, stat)]
+            rate=all_rate
+            rate+=(total(133)+(total(132) if stat=='physical_attack' else 0))/100
+            if stat == 'physical_attack':
+                rate-=maximum(120)/100
+                for buff in buffs:
+                    if buff.buff_id==118:
+                        source=combat.units.get(buff.source_uid)
+                        demons=sum(u.race==3 for u in allies_by_camp[source.camp]) if source else 0
+                        rate-=(buff.value+5*demons)/100
+            if unit.template_id == self.SON and stat == 'physical_attack':
+                # User-confirmed: Son's conversion and panel attack are
+                # combined before Lust/Sloth percentage attack changes.
+                value=max(0,(base+growth+flat)*max(0,1+rate))
+            else:
+                value=max(0,base*max(0,1+rate)+growth+flat)
+            if unit.template_id==80600021 and stat=='physical_attack':
+                # Hela's transfer ignores the combo increment, not other
+                # statuses. Resolve the same transforms for the ranking copy.
+                combo=sum(h.combo_growth_for(unit) for h in combat.hooks if hasattr(h,'combo_growth_for'))
+                if combo:
+                    ranked=max(0,base*max(0,1+rate)+(growth-combo)+flat)
+                    self._hela_dragon_attack[unit.uid]=self._resolve_stat(stat, int(ranked), adjustments)
+                    # The combo portion receives the same percentage changes
+                    # as panel attack; unrelated flat gains stay outside.
+                    value=max(0,(base+combo)*max(0,1+rate)+(growth-combo)+flat)
+                else:self._hela_dragon_attack.pop(unit.uid,None)
+            self._set_bonus(unit, stat, int(value) - base, adjustments)
+        aura, after_percent, _ = self._speed_aura(combat,unit,allies)
+        base = unit.speed - self.applied[(unit.uid, 'speed')]
+        adjusted_speed = self._speed_before_hooks(base,aura,after_percent,maximum(42),buffs)
+        self._set_bonus(unit, 'speed', adjusted_speed-base, adjustments)
+        self._refresh_defences(combat, unit, buffs, totals, maxima, adjustments, fish_policy)
+
+    def _refresh_defences(self, combat, unit, buffs, totals, maxima, adjustments, fish_policy,
+                          fields=('physical_defence', 'magical_defence')):
+        total = lambda bid: totals.get(bid,0)
+        maximum = lambda bid: maxima.get(bid,0)
+        for stat in fields:
+            base = getattr(unit, stat) - self.applied[(unit.uid, stat)]
+            # Sophia/Queen artifact description parameters:6+L attack/
+            # speed,12+2L defence. Reuse the existing stage1890 analysis.
+            # The tooltip gives six layers, but repeated-copy reports
+            # distinguish that naive48% interpretation from an empirical
+            # cap. Keep the alternative explicit in every run manifest.
+            hela_cap=combat.mechanism_options.get('hela_defence_cap_percent',maximum(180)*6)
+            if not isinstance(hela_cap,(int,float)) or isinstance(hela_cap,bool) or not 0<=hela_cap<=100:
+                raise ValueError('Hela defence cap must be an explicit percent in0..100')
+            # 52/71 are the same physical-defence percentage opcode49.
+            # Both defence kinds use their base before percentage changes.
+            rate = maximum(42) * 2 - min(total(180),hela_cap) - total(71 if stat=='physical_defence' else 72)
+            if stat == 'physical_defence':
+                fish_46=min(300,sum(b.value*b.stacks for b in buffs if b.buff_id==46 and b.source_skill==66000023))
+                if fish_policy=='largest_active':
+                    fish_46=max((b.value for b in buffs if b.buff_id==46 and b.source_skill==66000023),default=0)
+                other_46=max((b.value for b in buffs if b.buff_id==46 and b.source_skill!=66000023),default=0)
+                rate += fish_46+other_46-total(52)-min(30,total(81))
+            raw_base = max(0, base + total(27) - maximum(28))
+            raw_value = raw_base * (1 + rate / 100)
+            # Keep the part lost to the display/stat floor. Mod's temporary
+            # hit defence shares this percentage sum and is applied later.
+            self.defence_below_zero[(unit.uid,stat)] = min(0,raw_value)
+            value = max(0,raw_value)
+            self._set_bonus(unit, stat, int(value) - base, adjustments)
 
     def _has_passive(self, unit, code):
         return bool(self._passive_values(unit, code))
@@ -555,6 +748,7 @@ class CommonMechanics:
                     new = min(target.panel['physical_attack'] * 3, old + blocked * max(b.value for b in conversions) / 100)
                     self.growth[key] = new
                     self.growth[(target.uid, 'physical_attack')] += new - old
+                    combat.note_stat_write(target)
                     self.refresh_stats(combat)
         return amount
 
@@ -799,8 +993,10 @@ class CommonMechanics:
                     new = min(actor.panel[stat], old + increment)
                     self.growth[key] = new
                     self.growth[(actor.uid, stat)] += new - old
+                combat.note_stat_write(actor)
         self.refresh_stats(combat)
 
+    @handles_events('health_cost', 'action_start', 'action_end', 'damage', 'heal', 'buff', 'dispel', 'death')
     def on_event(self, combat, event):
         actor = combat.units.get(event.actor_uid)
         target = combat.units.get(event.target_uid)
@@ -825,6 +1021,7 @@ class CommonMechanics:
                                       old + shadow.panel['magical_attack'] * .6)
                             self.growth[key] = new
                             self.growth[(shadow.uid, 'magical_attack')] += new - old
+                            combat.note_stat_write(shadow)
                 if not (getattr(combat,'current_action',None) or {}).get('before_action_dispatched'):
                     self.before_action(combat, actor)
         elif event.kind == 'action_end' and actor:
@@ -836,6 +1033,7 @@ class CommonMechanics:
                 for dragon in self.owners(combat, self.DRAGON, actor.camp):
                     if dragon is not actor and self.artifact_level(dragon, 66000087) is not None:
                         self.dragon_actions[dragon.uid] += 1
+                        combat.note_stat_write(dragon)
             self.refresh_stats(combat)
         elif event.kind == 'damage' and actor and target:
             kind = event.payload['damage_kind']
@@ -941,6 +1139,7 @@ class CommonMechanics:
                     new = min(owner.panel['physical_attack'] * 3, old + gain)
                     self.growth[key] = new
                     self.growth[(owner.uid, 'physical_attack')] += new - old
+                    combat.note_stat_write(owner)
             self.refresh_stats(combat)
         elif event.kind in ('buff', 'dispel', 'death'):
             if not getattr(combat,'defer_copy_stats',False):self.refresh_stats(combat)

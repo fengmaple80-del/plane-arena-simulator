@@ -6,7 +6,7 @@ their skill with the unit. This module never grants an unreleased awakening.
 from collections import defaultdict
 from decimal import Decimal
 
-from combat import UnsupportedMechanism, scaled
+from combat import UnsupportedMechanism, scaled, handles_events
 
 
 class JinkaiMechanics:
@@ -149,6 +149,7 @@ class JinkaiMechanics:
                                       origin=dict(kind='reaction', mechanism='jinkai_kill_chase',
                                                   source_uid=owner.uid, trigger_uid=actor.uid))
 
+    @handles_events('death', 'damage')
     def on_event(self, battle, event):
         actor = battle.units.get(event.actor_uid)
         target = battle.units.get(event.target_uid)

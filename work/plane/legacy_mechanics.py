@@ -6,7 +6,7 @@ levels remain errors at preflight, never an implicit level-one artifact.
 from collections import defaultdict
 from decimal import Decimal
 from dataclasses import replace
-from combat import Buff, UnsupportedMechanism, scaled
+from combat import Buff, UnsupportedMechanism, scaled, handles_events
 from panel_conversion import convert_magic_to_hp
 
 
@@ -50,22 +50,34 @@ class LegacyMechanics:
         self._rows = {}
         self._aura = defaultdict(float)
 
+    def _passive_rows(self, unit):
+        """Index already-cached catalog records without caching any live eligibility."""
+        cached = self._rows.get(unit.uid)
+        if cached is not None:
+            return cached
+        try:
+            hero = self.catalog.hero_for(unit)
+        except KeyError:
+            rows = []
+        else:
+            # Supplemental rows override matching base rows. Artifact rows
+            # remain separate and stay in the original order after those rows.
+            normal = {}
+            for sid in (*hero.skill_ids, *hero.supplemental_ids):
+                for code, args in self.catalog.skill(sid).passives:
+                    normal[code] = (code, sid, args, False)
+            rows = list(normal.values())
+            rows.extend((code, sid, args, True) for sid in hero.artifact_ids
+                        for code, args in self.catalog.skill(sid).passives)
+        by_code = {}
+        for row in rows:
+            by_code.setdefault(row[0], []).append(row)
+        self._rows[unit.uid] = rows, by_code
+        return rows, by_code
+
     def records(self, unit, code=None):
-        """Supplemental rows override same-code base rows, never double-add."""
-        if unit.uid not in self._rows:
-            try:
-                h = self.catalog.hero_for(unit)
-            except KeyError:
-                self._rows[unit.uid] = []
-            else:
-                normal = {}
-                for sid in (*h.skill_ids, *h.supplemental_ids):
-                    for c, args in self.catalog.skill(sid).passives:
-                        normal[c] = (c, sid, args, False)
-                artifact = [(c, sid, args, True) for sid in h.artifact_ids
-                            for c, args in self.catalog.skill(sid).passives]
-                self._rows[unit.uid] = list(normal.values()) + artifact
-        return [r for r in self._rows[unit.uid] if code is None or r[0] == code]
+        rows, by_code = self._passive_rows(unit)
+        return list(rows if code is None else by_code.get(code, ()))
 
     def value(self, unit, code, default=0):
         values = []
@@ -76,9 +88,12 @@ class LegacyMechanics:
         return max(values, default=default)
 
     def has(self, unit, code):
-        return bool(self.records(unit, code))
+        rows, by_code = self._passive_rows(unit)
+        return bool(rows) if code is None else code in by_code
 
     def owners(self, combat, code, camp=None):
+        if combat.stat_writes is not None:
+            return combat.stat_writes.candidates(self, code, camp, self.has)
         return [u for u in combat.alive(camp) if self.has(u, code)]
 
     def preflight(self, combat, actor, skill):
@@ -110,14 +125,25 @@ class LegacyMechanics:
         self.refresh_auras(combat)
         self._refresh_buff_attacks(combat)
 
-    def refresh_auras(self, combat):
+    def refresh_auras(self, combat, *, stats_already_checked=False):
+        # All living recipients in one camp use the same defence aura.
+        aura_by_camp = {}
+        for owner in self.owners(combat, 72):
+            value = self.value(owner, 72)
+            aura_by_camp[owner.camp] = max(aura_by_camp.get(owner.camp, value), value)
+        changed = False
         for unit in combat.units.values():
-            amount = max((self.value(o, 72) for o in self.owners(combat, 72, unit.camp)), default=0) if unit.alive else 0
+            amount = aura_by_camp.get(unit.camp, 0) if unit.alive else 0
             for stat in ('physical_defence', 'magical_defence'):
                 key = (unit.uid, stat)
-                setattr(unit, stat, max(0, int(getattr(unit, stat) - self._aura[key] + amount)))
+                before = getattr(unit, stat)
+                after = max(0, int(before - self._aura[key] + amount))
+                if after != before:
+                    setattr(unit, stat, after)
+                    changed = True
                 self._aura[key] = amount
-        self.common.refresh_stats(combat)
+        if changed or not stats_already_checked:
+            self.common.refresh_stats(combat)
 
     def _gain(self, combat, unit, stat, amount, key, cap=None):
         k = (unit.uid, key)
@@ -584,6 +610,7 @@ class LegacyMechanics:
             self._gain(combat,actor,'physical_attack',actor.panel['physical_attack']*scaled(args[3:5],self.skill_level),
                        'combo_growth',actor.panel['physical_attack']*4)
 
+    @handles_events('action_start', 'damage', 'action_end', 'buff', 'dispel', 'death', 'revive')
     def on_event(self, combat, event):
         actor = combat.units.get(event.actor_uid)
         target = combat.units.get(event.target_uid)
@@ -684,7 +711,10 @@ class LegacyMechanics:
                     before = self.last_target.pop((target.uid, 'speed_before', actor.uid), target.speed)
                     self.counts[(actor.uid, 'speed_pool')] += max(0, before - target.speed)
             self._refresh_buff_attacks(combat)
-            if not getattr(combat,'defer_copy_stats',False):self.refresh_auras(combat)
+            if not getattr(combat,'defer_copy_stats',False):
+                # Common has already processed the buff; any attack gains above
+                # refresh at the point of change. Only a changed aura needs more work.
+                self.refresh_auras(combat, stats_already_checked=event.kind == 'buff')
 
     def _extra_actions(self, combat, actor, skill_id):
         if not actor.alive or self.catalog.skill(skill_id).activation_type != 1 or skill_id == 61000001:

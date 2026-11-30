@@ -7,7 +7,7 @@ silently replaced by a nominal artifact level or an observed battle outcome.
 from collections import defaultdict
 from decimal import Decimal
 
-from combat import Buff, UnsupportedMechanism, scaled, PRIMARY_DAMAGE
+from combat import Buff, UnsupportedMechanism, scaled, PRIMARY_DAMAGE, handles_events
 
 
 class ModernMechanics:
@@ -79,6 +79,8 @@ class ModernMechanics:
         return sid, scaled(values, level)
 
     def owners(self, battle, code, camp=None):
+        if battle.stat_writes is not None:
+            return battle.stat_writes.candidates(self, code, camp, self.has)
         return [u for u in battle.alive(camp) if self.has(u, code)]
 
     def race_count(self, battle, unit, race, *, initial=False, exclude=False):
@@ -215,13 +217,15 @@ class ModernMechanics:
                 if buff.source_skill==66000106 and source.race==self.UNDEAD and self.has(unit,178):
                     # The dragon amplifies the crown's speed share, not its attack or defence.
                     bonuses['speed']+=source.panel['speed']*factor*self.datum(unit,178)[1]/100
-        for victim in battle.alive():
-            for buff in battle.active_buffs(victim):
-                if buff.buff_id not in (164,165) or buff.source_skill!=66000066:
-                    continue
-                if self.claw_links.get((buff.source_uid,victim.uid))==unit.uid:
-                    for stat,amount in buff.stat_modifiers.items():
-                        bonuses[stat]-=amount
+        # Only a recorded recipient of Bloodclaw's transfer can receive a share.
+        if unit.uid in self.claw_links.values():
+            for victim in battle.alive():
+                for buff in battle.active_buffs(victim):
+                    if buff.buff_id not in (164,165) or buff.source_skill!=66000066:
+                        continue
+                    if self.claw_links.get((buff.source_uid,victim.uid))==unit.uid:
+                        for stat,amount in buff.stat_modifiers.items():
+                            bonuses[stat]-=amount
         return dict(bonuses)
 
     def _solomon_preempt(self, battle, actor, skill):
@@ -834,6 +838,7 @@ class ModernMechanics:
                 attacker.hp-=amount
                 battle.emit('signed_reflection',owner,attacker,61120001,amount=amount,hp_before=before,hp_after=attacker.hp)
 
+    @handles_events('action_start', 'targets', 'action_end', 'damage', 'death', 'heal', 'dispel')
     def on_event(self,battle,event):
         actor=battle.units.get(event.actor_uid)
         target=battle.units.get(event.target_uid)
@@ -914,7 +919,9 @@ class ModernMechanics:
                 if humans:
                     recipient=min(humans,key=lambda u:(u.hp/u.max_hp,u.hp,u.position))
                     self.common._heal(battle,owner,recipient,int(owner.panel['magical_attack']*self.datum(owner,188)[1]/100*len(removed)),self.datum(owner,188)[0])
-        if event.kind in ('buff','death','dispel','action_end') and not getattr(battle,'defer_copy_stats',False):
+        # Buff application is handled by Common/Legacy before this hook;
+        # Modern makes no changes on a buff event.
+        if event.kind in ('death','dispel','action_end') and not getattr(battle,'defer_copy_stats',False):
             self.refresh_stats(battle)
 
     def after_negative_copy(self,battle,actor,target,source,skill):
@@ -1196,5 +1203,4 @@ class ModernMechanics:
             self.count[(unit.uid,'rage_hits')]=0
         self.round+=1
         self.acted.clear()
-        self.common.refresh_stats(battle)
         self.refresh_stats(battle)
